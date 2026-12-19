@@ -55,7 +55,9 @@ func (r *NutricionRepository) DesactivarMenusAnitguos() {
 	today := time.Now().Format("2006-01-02")
 	err := r.db.
 		Model(&models.NutricionMenu{}).
-		Where("fecha_fin = ? AND state = ?", today, "A").
+		// fecha_fin es exclusiva (inicio + N*7). Con "<=" también se limpian los
+		// menús que el cron no alcanzó a desactivar (p. ej. servidor caído a medianoche).
+		Where("fecha_fin <= ? AND state = ?", today, "A").
 		Updates(map[string]interface{}{
 			"state":  "I",
 			"estado": "FIN",
@@ -257,6 +259,49 @@ func (r *NutricionRepository) ActivarMenu(menuID, dietaPacienteID uint) error {
 		return tx.Model(&models.NutricionMenu{}).
 			Where("id = ? AND state = 'A'", menuID).
 			Update("estado", models.EstadoMenuActivo).Error
+	})
+}
+
+// SincronizarMenusPorFecha activa, en cada dieta, el menú cuyo rango
+// [fecha_inicio, fecha_fin) contiene el día de hoy y deja los demás en PENDIENTE.
+// Así un plan de varios menús consecutivos (p. ej. 4 semanas en un mes) avanza
+// solo. Si varios menús se solapan gana el de fecha_inicio más reciente. Las
+// dietas sin ningún menú vigente hoy no se tocan (se respeta la activación manual).
+// dietaID nil = todas las dietas.
+func (r *NutricionRepository) SincronizarMenusPorFecha(dietaID *uint) error {
+	today := time.Now().Format("2006-01-02")
+	q := r.db.Model(&models.NutricionMenu{}).
+		Where("state = 'A' AND fecha_inicio <= ? AND fecha_fin > ?", today, today)
+	if dietaID != nil {
+		q = q.Where("dieta_paciente_id = ?", *dietaID)
+	}
+	var vigentes []models.NutricionMenu
+	if err := q.Order("fecha_inicio DESC, id DESC").Find(&vigentes).Error; err != nil {
+		return err
+	}
+
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		vistos := make(map[uint]bool)
+		for _, m := range vigentes {
+			if vistos[m.DietaPacienteID] {
+				continue
+			}
+			vistos[m.DietaPacienteID] = true
+			if err := tx.Model(&models.NutricionMenu{}).
+				Where("dieta_paciente_id = ? AND state = 'A' AND id <> ? AND estado = ?",
+					m.DietaPacienteID, m.ID, models.EstadoMenuActivo).
+				Update("estado", models.EstadoMenuPendiente).Error; err != nil {
+				return err
+			}
+			if m.Estado != models.EstadoMenuActivo {
+				if err := tx.Model(&models.NutricionMenu{}).
+					Where("id = ?", m.ID).
+					Update("estado", models.EstadoMenuActivo).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 

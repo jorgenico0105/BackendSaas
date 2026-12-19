@@ -54,6 +54,9 @@ func (s *NutricionService) GetMenuReport(dieta *models.NutricionDietaPaciente, m
 // Desactivar menus
 func (s *NutricionService) DeactivateOldMenus(ctx context.Context) {
 	s.repo.DesactivarMenusAnitguos()
+	if err := s.repo.SincronizarMenusPorFecha(nil); err != nil {
+		log.Println("error activando menús por fecha:", err)
+	}
 }
 
 // ─── Grupos de alimento ───────────────────────────────────────────────────────
@@ -406,6 +409,13 @@ func (s *NutricionService) AssignMenuFromPlantilla(dietaID uint, req models.Assi
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
+	}
+
+	// Si el nuevo menú cubre la fecha de hoy, pasa a ser el ACTIVO de la dieta.
+	if err := s.repo.SincronizarMenusPorFecha(&dietaID); err != nil {
+		log.Println("[menu] error sincronizando estado por fecha:", err)
+	} else if fresh, err := s.repo.FindMenuByID(menu.ID); err == nil {
+		menu.Estado = fresh.Estado
 	}
 
 	return menu, nil
